@@ -28,13 +28,14 @@ Resolution principles (from the design + the grounding analysis):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 
 from kiro_crew.config.paths import config_dir
 from kiro_crew.platform.context import PlatformCompositionError
@@ -1100,6 +1101,41 @@ def _store() -> ProfileStore:
     return held[1]
 
 
+#: The store and snapshot a :func:`pinned_profile_snapshot` block reads.
+_PINNED_SNAPSHOT: "contextvars.ContextVar[Optional[Tuple[ProfileStore, _Snapshot]]]" = (
+    contextvars.ContextVar("kiro_crew_pinned_profile_snapshot", default=None)
+)
+
+
+@contextlib.contextmanager
+def pinned_profile_snapshot() -> Iterator[None]:
+    """Read every profile lookup in the block from one snapshot of the caller's store.
+
+    For a decision that picks profiles and then asks them: a reload between the
+    two would otherwise pick by one state and ask by the next. An unloaded store
+    is not pinned, so each lookup still denies on its own; a block inside one
+    keeps the outer pin.
+    """
+    store = _store()
+    held = _PINNED_SNAPSHOT.get()
+    if (held is not None and held[0] is store) or not store.resolved():
+        yield
+        return
+    token = _PINNED_SNAPSHOT.set((store, store.snapshot()))
+    try:
+        yield
+    finally:
+        _PINNED_SNAPSHOT.reset(token)
+
+
+def _resolved_snapshot(store: ProfileStore) -> "Optional[_Snapshot]":
+    """*store*'s pinned snapshot, else its current one once resolved, else ``None``."""
+    held = _PINNED_SNAPSHOT.get()
+    if held is not None and held[0] is store:
+        return held[1]
+    return store.snapshot() if store.resolved() else None
+
+
 def bound_surfaces() -> Tuple[str, ...]:
     """Surface ids that have a profile bound to them, sorted.
 
@@ -1608,10 +1644,10 @@ def resolve_task_bound_profile(agent: str) -> Optional[Profile]:
     """
     if not agent:
         return None
-    if not _store().resolved():
+    snap = _resolved_snapshot(_store())
+    if snap is None:
         logger.warning("profile store not yet loaded; denying task bind %r this call", agent)
         return deny_all_profile(f"_deny_all_unloaded:task:{agent}")
-    snap = _store().snapshot()
     name = snap.by_bind.get(("task", agent))
     return snap.by_name.get(name) if name else None
 
@@ -1650,7 +1686,8 @@ def resolve_active_scope(
       chain could mix bindings from two different states.
     """
     surface = _infer_surface(session_key)
-    if not _store().resolved():
+    snap = _resolved_snapshot(_store())
+    if snap is None:
         # The store has never loaded and another thread owns that first load. An
         # empty snapshot is indistinguishable from a genuine no-profiles host, so
         # reporting "no profile bound" here would let governance_permits answer
@@ -1662,7 +1699,6 @@ def resolve_active_scope(
             surface,
         )
         return deny_all_profile(f"_deny_all_unloaded:{surface}")
-    snap = _store().snapshot()
 
     def _for_bind(bind: Bind) -> Optional[Profile]:
         name = snap.by_bind.get((bind.type, bind.id))
