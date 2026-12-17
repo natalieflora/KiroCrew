@@ -1164,7 +1164,37 @@ def _ls(cfg: PodConfig, args: argparse.Namespace) -> None:
     else:
         print("no pods running")
     _print_refusals(cfg)
-    _print_orphans(cfg, orphans)
+    held = _held_by_systemd(cfg, orphans)
+    _print_orphans(cfg, [n for n in orphans if n not in held])
+    if held:
+        print(
+            f"\n{len(held)} pod HOME(s) whose unit systemd still holds, so not orphaned "
+            "(`activating`: starting, or restarting after a crash):"
+        )
+        for n, state in held.items():
+            print(f"  {n:<26} {state:<12} logs: kirocrew pod logs {n}")
+
+
+def _held_by_systemd(cfg: PodConfig, orphans: list[str]) -> dict[str, str]:
+    """The orphan HOMEs whose systemd unit is not in a terminal state, by ActiveState.
+
+    The orphan scan reads ``--state=active``, so a unit in its ``Restart=on-failure``
+    backoff (``activating``) is missed: the case ``_prune_one_decide`` re-checks at
+    delete time. Only an ``inactive`` or ``failed`` unit is gone. A query that cannot
+    be answered leaves the HOME an orphan. Text form only, one ``systemctl show`` per
+    orphan; the ``--json`` documents are not judged here.
+    """
+    if rt.IS_MACOS or rt.IS_WINDOWS:
+        return {}
+    held: dict[str, str] = {}
+    for n in orphans:
+        try:
+            state, _restarts = rt.unit_state(cfg, rt.validate_name(n))
+        except rt.PodError:
+            continue
+        if state not in ("inactive", "failed", "unknown"):
+            held[n] = state
+    return held
 
 
 def _print_refusals(cfg: PodConfig) -> None:
@@ -1262,9 +1292,11 @@ def _parse_older_than(spec: str) -> float:
 def _prune(cfg: PodConfig, args: argparse.Namespace) -> None:
     """Bulk-reclaim orphaned pod HOMEs (the N-at-once form of `pod down <name>`).
 
-    Enumerates the same orphan set ``ls`` reports, optionally keeps anything
-    whose last activity is younger than ``--older-than``, and reclaims each
-    survivor through the same safe delete path ``down`` uses. Per-name results,
+    Enumerates the orphan set ``ls --json --orphans`` reports as unused (the text
+    ``ls`` sets apart a HOME whose unit systemd still holds, and the delete-time
+    recheck below refuses it), optionally keeps anything whose last activity is
+    younger than ``--older-than``, and reclaims each survivor through the same
+    safe delete path ``down`` uses. Per-name results,
     because a prune where three of nine names succeeded must say which three —
     one aggregate "done" line would hide partial failure.
     """
